@@ -91,23 +91,18 @@ if [ "$SKIP_SYNC" != "1" ]; then
     # stage-runtime.sh (aosp_tag from METADATA) nor the JNI stamps use them.
     echo "  RECLAIM_GIT_OBJECTS=1: deleting project git object stores..."
     df -h . || true
-    # Modern repo keeps the real git dirs in .repo/project-objects/<path>.git
-    # and symlinks them from .repo/projects/<path>.git (older repo kept real
-    # dirs in .repo/projects). Searching only the latter freed 0 bytes in
-    # run 51425050867, leaving 6.5 GB for out/. Delete real dirs in both
-    # roots, except the two patched projects.
-    find .repo/project-objects .repo/projects -type d -name .git \
-      ! -path ".repo/project-objects/libcore.git" \
-      ! -path ".repo/projects/libcore.git" \
-      ! -path ".repo/project-objects/external/skia.git" \
-      ! -path ".repo/projects/external/skia.git" \
+    # Modern repo keeps real git dirs in .repo/project-objects/<name>.git
+    # and per-checkout gitdirs in .repo/projects/<path>.git (whose objects/
+    # symlink into project-objects). NOTE the pattern: the stores are named
+    # "<name>.git", so -name .git matches nothing -- that bug freed 0 bytes
+    # in runs 51425050867/51431194978, leaving 6.5 GB for out/. The patches
+    # above are already applied and neither the build nor stage-runtime.sh
+    # needs AOSP git metadata, so delete every store in both roots.
+    find .repo/project-objects .repo/projects -type d -name "*.git" \
       -prune -exec rm -rf {} + 2>/dev/null || true
-    # Remove the worktrees' now-dangling .git files (exported-tree layout),
-    # keeping the two patched projects' gitdirs working.
-    find . -maxdepth 5 -name .git -type f \
+    # Remove the worktrees' .git symlinks/files (exported-tree layout).
+    find . -maxdepth 5 -name .git \( -type f -o -type l \) \
       ! -path "./.repo/*" \
-      ! -path "./libcore/.git" \
-      ! -path "./external/skia/.git" \
       -delete 2>/dev/null || true
     rm -rf .repo/downloads 2>/dev/null || true
     df -h . || true
