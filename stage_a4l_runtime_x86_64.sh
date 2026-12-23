@@ -91,10 +91,25 @@ if [ "$SKIP_SYNC" != "1" ]; then
     # stage-runtime.sh (aosp_tag from METADATA) nor the JNI stamps use them.
     echo "  RECLAIM_GIT_OBJECTS=1: deleting project git object stores..."
     df -h . || true
-    find .repo/projects -type d -name .git \
+    # Modern repo keeps the real git dirs in .repo/project-objects/<path>.git
+    # and symlinks them from .repo/projects/<path>.git (older repo kept real
+    # dirs in .repo/projects). Searching only the latter freed 0 bytes in
+    # run 51425050867, leaving 6.5 GB for out/. Delete real dirs in both
+    # roots, except the two patched projects.
+    find .repo/project-objects .repo/projects -type d -name .git \
+      ! -path ".repo/project-objects/libcore.git" \
       ! -path ".repo/projects/libcore.git" \
+      ! -path ".repo/project-objects/external/skia.git" \
       ! -path ".repo/projects/external/skia.git" \
       -prune -exec rm -rf {} + 2>/dev/null || true
+    # Remove the worktrees' now-dangling .git files (exported-tree layout),
+    # keeping the two patched projects' gitdirs working.
+    find . -maxdepth 5 -name .git -type f \
+      ! -path "./.repo/*" \
+      ! -path "./libcore/.git" \
+      ! -path "./external/skia/.git" \
+      -delete 2>/dev/null || true
+    rm -rf .repo/downloads 2>/dev/null || true
     df -h . || true
   fi
   popd >/dev/null
