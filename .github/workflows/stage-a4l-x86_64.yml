@@ -1,0 +1,139 @@
+# SPDX-License-Identifier: Apache-2.0
+# One-time a4l x86_64 runtime staging on a GitHub-hosted x86_64 runner.
+# Manual dispatch only (workflow_dispatch) -- an AOSP sync + Soong build job easily
+# runs for hours, so it must never be triggered by a push.
+name: stage-a4l-x86_64
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_webview:
+        description: "Pass --webview to stage-runtime.sh (adds ~100 MB)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage-a4l-x86_64
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    name: Stage a4l x86_64 runtime (AOSP android-13.0.0_r84)
+    # Pin the image (same reason as android-4-linux/a4l's own CI): ubuntu-latest
+    # floats and its toolchain/glibc move underneath the AOSP build. ubuntu-24.04
+    # standard runners are x86_64 (4 vCPU / 16 GB RAM).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Runner info
+        run: |
+          uname -m
+          nproc
+          free -h
+          df -h / "$GITHUB_WORKSPACE"
+
+      - name: Free disk space
+        # The synced AOSP tree + Soong out/ need ~60-120 GB. The runner image's
+        # preinstalled Android SDK, .NET and GHC toolchains are unused here
+        # (same removals as android-4-linux/a4l's present job).
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo rm -rf /usr/local/lib/heroku 2>/dev/null || true
+          df -h /
+
+      - name: Install AOSP build prerequisites
+        timeout-minutes: 20
+        run: |
+          apt_opts="-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
+          for attempt in 1 2 3; do
+            # shellcheck disable=SC2086
+            timeout 240 sudo apt-get update -qq $apt_opts || true
+            # shellcheck disable=SC2086
+            if timeout 300 sudo apt-get install -y $apt_opts \
+                 git gnupg flex bison gperf build-essential zip curl \
+                 zlib1g-dev python3 rsync zstd libssl-dev libncurses-dev \
+                 libxml2 libxml2-utils xsltproc libx11-dev libgl1-mesa-dev \
+                 g++-multilib x11proto-core-dev lib32z1-dev libglu1-mesa-dev \
+                 rclone; then
+              exit 0
+            fi
+            echo "apt attempt ${attempt} failed or timed out; retrying"
+            sleep 15
+          done
+          echo "apt failed three times" >&2
+          exit 1
+
+      - name: Configure git and Java for the AOSP build
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global --add safe.directory '*'
+          # android-13 builds with JDK 17 (the tree also ships prebuilts/jdk);
+          # the 24.04 image ships Temurin JDKs, so point at 17 when present.
+          if [ -n "${JAVA_HOME_17_X64:-}" ]; then
+            echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          fi
+          java -version 2>&1 | head -3 || true
+          repo version 2>/dev/null || echo "repo tool: fetched by the staging script"
+
+      - name: Stage a4l x86_64 runtime (sync AOSP, build, pack)
+        timeout-minutes: 330
+        env:
+          INCLUDE_WEBVIEW: ${{ inputs.include_webview && '1' || '0' }}
+        run: |
+          chmod +x stage_a4l_runtime_x86_64.sh
+          df -h /
+          ./stage_a4l_runtime_x86_64.sh 2>&1 | tee stage.log
+          df -h /
+
+      - name: Record outputs and checksums
+        if: success()
+        run: |
+          ls -lh a4l_stage_out/runtime-x86_64.tar.zst a4l_stage_out/runtime-x86_64.bionic-offsets.h
+          sha256sum a4l_stage_out/runtime-x86_64.tar.zst a4l_stage_out/runtime-x86_64.bionic-offsets.h | tee a4l_stage_out/SHA256SUMS
+          {
+            echo "### a4l x86_64 runtime staged"
+            echo ""
+            echo '```'
+            sha256sum a4l_stage_out/runtime-x86_64.tar.zst a4l_stage_out/runtime-x86_64.bionic-offsets.h
+            ls -lh a4l_stage_out/runtime-x86_64.tar.zst a4l_stage_out/runtime-x86_64.bionic-offsets.h
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Preserve outputs as a workflow artifact (fallback)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: a4l-runtime-x86_64
+          path: |
+            a4l_stage_out/runtime-x86_64.tar.zst
+            a4l_stage_out/runtime-x86_64.bionic-offsets.h
+            a4l_stage_out/SHA256SUMS
+          # .tar.zst is already compressed; store the zip uncompressed.
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload outputs to Google Drive
+        timeout-minutes: 30
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE_CONFIG }}
+        run: |
+          if [ -z "$RCLONE_CONFIG" ]; then
+            echo "::error::RCLONE_CONFIG secret is not set on this repo -- Drive upload skipped (artifact above is preserved for 7 days)."
+            exit 1
+          fi
+          mkdir -p "$HOME/.config/rclone"
+          printf '%s\n' "$RCLONE_CONFIG" > "$HOME/.config/rclone/rclone.conf"
+          chmod 600 "$HOME/.config/rclone/rclone.conf"
+          # Config carries root_folder_id=169FhS-NKU6hjR9vBFBFIZ8B1seJOFUT9 ("Teleprompter v2.0.0").
+          rclone lsd gdrive:
+          rclone copy a4l_stage_out/runtime-x86_64.tar.zst gdrive: -v --stats=30s
+          rclone copy a4l_stage_out/runtime-x86_64.bionic-offsets.h gdrive: -v
+          echo "=== Drive folder contents ==="
+          rclone lsl gdrive:
