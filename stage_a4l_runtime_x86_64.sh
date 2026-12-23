@@ -21,6 +21,9 @@
 #   RECLAIM_GIT_OBJECTS=1           (delete synced projects' git object stores under
 #                                    .repo/projects after patching, to save ~20-40 GB disk
 #                                    on size-constrained runners; working trees untouched)
+#   ADD_SWAP_GB=12                  (at build start, add a swapfile of this size via sudo;
+#                                    a standard GH runner has 15 GiB RAM, under AOSP's
+#                                    ~16 GB minimum, and Soong bootstrap/analysis OOMs)
 set -euo pipefail
 unset -f grep egrep fgrep sed awk ls find 2>/dev/null || true
 
@@ -117,6 +120,23 @@ echo "== [4/6] Syncing a4l JNI library sources into AOSP tree =="
 
 echo "== [5/6] Building host ART, framework-res, and stamped a4l JNI libs =="
 if [ "$SKIP_BUILD" != "1" ]; then
+  # Add swap after sync/reclaim (not before: it would eat sync headroom).
+  # Runs 51425050867+ died SIGTERM in Soong bootstrap on a 15 GiB runner.
+  if [ -n "${ADD_SWAP_GB:-}" ] && [ "$ADD_SWAP_GB" != "0" ]; then
+    swapfile="/a4l.swap"
+    echo "== Adding ${ADD_SWAP_GB}G swapfile at $swapfile =="
+    if sudo -n true 2>/dev/null; then
+      sudo fallocate -l "${ADD_SWAP_GB}G" "$swapfile" \
+        && sudo chmod 600 "$swapfile" \
+        && sudo mkswap "$swapfile" >/dev/null \
+        && sudo swapon "$swapfile" \
+        && { swapon --show || true; free -h; } \
+        || echo "WARNING: could not add swapfile (continuing without it)" >&2
+    else
+      echo "WARNING: no passwordless sudo, skipping swapfile" >&2
+    fi
+    df -h . || true
+  fi
   pushd "$ACL_AOSP_ROOT" >/dev/null
   # build/envsetup.sh is not nounset-safe: it references unset variables
   # (TOP, ZSH_VERSION, ...), so sourcing it under `set -u` aborts the build.
