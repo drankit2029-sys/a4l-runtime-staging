@@ -18,6 +18,9 @@
 #   SKIP_SYNC=1                     (skip repo init/sync if ACL_AOSP_ROOT is already synced)
 #   SKIP_BUILD=1                    (skip Soong build if already built)
 #   INCLUDE_WEBVIEW=1               (pass --webview to stage-runtime.sh, adds ~100 MB)
+#   RECLAIM_GIT_OBJECTS=1           (delete synced projects' git object stores under
+#                                    .repo/projects after patching, to save ~20-40 GB disk
+#                                    on size-constrained runners; working trees untouched)
 set -euo pipefail
 unset -f grep egrep fgrep sed awk ls find 2>/dev/null || true
 
@@ -32,6 +35,7 @@ JOBS="${JOBS:-$(nproc)}"
 SKIP_SYNC="${SKIP_SYNC:-0}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 INCLUDE_WEBVIEW="${INCLUDE_WEBVIEW:-0}"
+RECLAIM_GIT_OBJECTS="${RECLAIM_GIT_OBJECTS:-0}"
 
 export ACL_AOSP_ROOT
 
@@ -79,6 +83,20 @@ if [ "$SKIP_SYNC" != "1" ]; then
       fi
     fi
   done
+  if [ "$RECLAIM_GIT_OBJECTS" = "1" ]; then
+    # A 1145-project depth-1 sync leaves a second copy of most_history in
+    # .repo/projects/<path>.git object stores. On a 145 GB runner that plus
+    # the working tree leaves <1 GB for out/, so reclaim it here (the two
+    # patched projects keep theirs). Working trees are untouched; neither
+    # stage-runtime.sh (aosp_tag from METADATA) nor the JNI stamps use them.
+    echo "  RECLAIM_GIT_OBJECTS=1: deleting project git object stores..."
+    df -h . || true
+    find .repo/projects -type d -name .git \
+      ! -path ".repo/projects/libcore.git" \
+      ! -path ".repo/projects/external/skia.git" \
+      -prune -exec rm -rf {} + 2>/dev/null || true
+    df -h . || true
+  fi
   popd >/dev/null
 else
   echo "  SKIP_SYNC=1: reusing $ACL_AOSP_ROOT"
@@ -90,6 +108,9 @@ echo "== [4/6] Syncing a4l JNI library sources into AOSP tree =="
 echo "== [5/6] Building host ART, framework-res, and stamped a4l JNI libs =="
 if [ "$SKIP_BUILD" != "1" ]; then
   pushd "$ACL_AOSP_ROOT" >/dev/null
+  # build/envsetup.sh is not nounset-safe: it references unset variables
+  # (TOP, ZSH_VERSION, ...), so sourcing it under `set -u` aborts the build.
+  set +u
   # shellcheck disable=SC1091
   source build/envsetup.sh
   lunch aosp_x86_64-eng
@@ -105,6 +126,7 @@ if [ "$SKIP_BUILD" != "1" ]; then
     libopenjdkjvm \
     libjavacrypto \
     libart-compiler
+  set -u
   popd >/dev/null
 else
   echo "  SKIP_BUILD=1: reusing existing build outputs in $ACL_AOSP_ROOT/out"

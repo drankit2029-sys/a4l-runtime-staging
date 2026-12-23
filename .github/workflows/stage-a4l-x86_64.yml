@@ -44,7 +44,15 @@ jobs:
         run: |
           df -h /
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
-          sudo rm -rf /usr/local/lib/heroku 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/heroku /opt/codeql /usr/local/lib/R \
+            /usr/local/share/boost /opt/google-cloud-sdk 2>/dev/null || true
+          # Hosted toolcache (multi-version Python/Node/Go/Ruby/JDKs): unused here --
+          # system python3 and /usr/lib/jvm Temurin 17 are kept, and Soong builds
+          # with the tree's own prebuilts/jdk. Actions' JS steps use the runner's
+          # bundled node, not the toolcache.
+          sudo rm -rf "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}"/* \
+            "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}"/.[!.]* 2>/dev/null || true
+          sudo rm -rf /opt/acttoolcache 2>/dev/null || true
           df -h /
 
       - name: Install AOSP build prerequisites
@@ -61,6 +69,8 @@ jobs:
                  libxml2 libxml2-utils xsltproc libx11-dev libgl1-mesa-dev \
                  g++-multilib x11proto-core-dev lib32z1-dev libglu1-mesa-dev \
                  rclone; then
+              sudo rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb 2>/dev/null || true
+              df -h /
               exit 0
             fi
             echo "apt attempt ${attempt} failed or timed out; retrying"
@@ -74,9 +84,13 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config --global --add safe.directory '*'
-          # android-13 builds with JDK 17 (the tree also ships prebuilts/jdk);
-          # the 24.04 image ships Temurin JDKs, so point at 17 when present.
-          if [ -n "${JAVA_HOME_17_X64:-}" ]; then
+          # android-13 builds with JDK 17 (the tree also ships prebuilts/jdk).
+          # Prefer the image's system Temurin 17; the hosted toolcache copy was
+          # deleted with the disk-freeing step, so only use JAVA_HOME_17_X64
+          # when its java binary actually exists.
+          if [ -x /usr/lib/jvm/temurin-17-jdk-amd64/bin/java ]; then
+            echo "JAVA_HOME=/usr/lib/jvm/temurin-17-jdk-amd64" >> "$GITHUB_ENV"
+          elif [ -n "${JAVA_HOME_17_X64:-}" ] && [ -x "$JAVA_HOME_17_X64/bin/java" ]; then
             echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
           fi
           java -version 2>&1 | head -3 || true
@@ -84,9 +98,17 @@ jobs:
 
       - name: Stage a4l x86_64 runtime (sync AOSP, build, pack)
         timeout-minutes: 330
+        # shell: bash is -eo pipefail; the explicit set -o pipefail below keeps
+        # a failing staging script from being masked by tee's exit status
+        # (run 51418108702: script died in envsetup, step falsely succeeded).
+        shell: bash
         env:
           INCLUDE_WEBVIEW: ${{ inputs.include_webview && '1' || '0' }}
+          # 145 GB runner: sync fills ~105 GB, so reclaim project git object
+          # stores after patching or out/ has no room to build into.
+          RECLAIM_GIT_OBJECTS: "1"
         run: |
+          set -o pipefail
           chmod +x stage_a4l_runtime_x86_64.sh
           df -h /
           ./stage_a4l_runtime_x86_64.sh 2>&1 | tee stage.log
