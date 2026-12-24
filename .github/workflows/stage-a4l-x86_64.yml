@@ -291,13 +291,16 @@ jobs:
           # compiling a4l bionic shims: android/hardware_buffer.h and
           # android/input.h not found). stage-bionic's include line resolves
           # framework headers from out/soong/ndk/sysroot/usr/include LAST.
+          # Search all of frameworks/native: stable NDK headers live in
+          # frameworks/native/include/android/ in r84, not only libs/*/include
+          # (rescue run 51562203102 still missed input.h/hardware_buffer_jni.h).
           SYSROOT_INC="$ACL_AOSP_ROOT/out/soong/ndk/sysroot/usr/include"
           mkdir -p "$SYSROOT_INC/android" "$SYSROOT_INC/aaudio"
           for h in hardware_buffer.h hardware_buffer_jni.h native_window.h \
                    native_activity.h rect.h bitmap.h imagedecoder.h input.h \
                    looper.h keycodes.h input_device.h configuration.h \
                    asset_manager.h sensor.h; do
-            src=$(find "$ACL_AOSP_ROOT/frameworks/native/libs" -path "*/include/android/$h" -print -quit 2>/dev/null)
+            src=$(find "$ACL_AOSP_ROOT/frameworks/native" -path "*/include/android/$h" -print -quit 2>/dev/null)
             [ -n "$src" ] && cp "$src" "$SYSROOT_INC/android/$h"
           done
           src=$(find "$ACL_AOSP_ROOT/libcore" -name jni.h -print -quit 2>/dev/null)
