@@ -296,7 +296,10 @@ jobs:
           # (rescue run 51562203102 still missed input.h/hardware_buffer_jni.h).
           SYSROOT_INC="$ACL_AOSP_ROOT/out/soong/ndk/sysroot/usr/include"
           mkdir -p "$SYSROOT_INC/android" "$SYSROOT_INC/aaudio"
-          for h in hardware_buffer.h hardware_buffer_jni.h native_window.h \
+          # Whole stable-header dir first (covers transitive deps like
+          # asset_manager_jni.h), then per-name find for libs/ headers.
+          cp "$ACL_AOSP_ROOT/frameworks/native/include/android"/*.h "$SYSROOT_INC/android/" 2>/dev/null || true
+          for h in hardware_buffer.h hardware_buffer_jni.h native_window.h data_space.h \
                    native_activity.h rect.h bitmap.h imagedecoder.h input.h \
                    looper.h keycodes.h input_device.h configuration.h \
                    asset_manager.h sensor.h; do
