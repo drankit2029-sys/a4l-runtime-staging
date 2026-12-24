@@ -72,7 +72,13 @@ jobs:
         \ objects;\n# shard builds may only produce apex10000 variants (runs\n# 51504893755/51525853587 packed only _apex10000 crt objects).\n# Build the plain variants here from synced sources when absent.\n\
         CRT_PRESENT=\"$ACL_AOSP_ROOT/out/soong/.intermediates/bionic/libc/crtbegin_dynamic/android_x86_64/crtbegin_dynamic.o\"\nif [ ! -e \"$CRT_PRESENT\" ]; then\n  echo \"Building crtbegin_dynamic/crtend_android\
         \ in stage job...\"\n  pushd \"$ACL_AOSP_ROOT\" >/dev/null\n  set +u\n  # shellcheck disable=SC1091\n  source build/envsetup.sh\n  lunch aosp_x86_64-eng\n  m -j\"$JOBS\" crtbegin_dynamic crtend_android\n\
-        \  set -u\n  popd >/dev/null\nfi\n\"$RUNNER_TEMP/a4l/tools/stage-runtime.sh\" \\\n  --arch x86_64 \\\n  --out \"$STAGE_DIR\" \\\n  --prefix \"$RUNTIME_PREFIX\" \\\n  --boot-image \\\n  --cacerts\
-        \ \\\n  --offsets \"$OFFSETS_FILE\" \\\n  --tar \"$TAR_FILE\" \\\n  \"${EXTRA_FLAGS[@]}\"\n\"$RUNNER_TEMP/a4l/tools/stage-runtime.sh\" --check \"$STAGE_DIR\"\nls -lh \"$TAR_FILE\" \"$OFFSETS_FILE\"\
-        \nsha256sum \"$TAR_FILE\" \"$OFFSETS_FILE\"\nrclone copyto \"$TAR_FILE\" \\\n  \"${RCLONE_REMOTE}runtime-x86_64.tar.zst\" \\\n  --drive-root-folder-id=\"$DRIVE_FOLDER_ID\" --stats=15s\nrclone copyto\
-        \ \"$OFFSETS_FILE\" \\\n  \"${RCLONE_REMOTE}runtime-x86_64.bionic-offsets.h\" \\\n  --drive-root-folder-id=\"$DRIVE_FOLDER_ID\" --stats=15s\n"
+        \  set -u\n  popd >/dev/null\nfi\n# Populate NDK sysroot headers from synced sources: shard packs carry\n# only sysroot fragments their targets built (run 51556295198 died\n# compiling a4l bionic\
+        \ shims: android/hardware_buffer.h and\n# android/input.h not found). stage-bionic's include line resolves\n# framework headers from out/soong/ndk/sysroot/usr/include LAST.\nSYSROOT_INC=\"$ACL_AOSP_ROOT/out/soong/ndk/sysroot/usr/include\"\
+        \nmkdir -p \"$SYSROOT_INC/android\" \"$SYSROOT_INC/aaudio\"\nfor h in hardware_buffer.h hardware_buffer_jni.h native_window.h \\\n         native_activity.h rect.h bitmap.h imagedecoder.h input.h\
+        \ \\\n         looper.h keycodes.h input_device.h configuration.h \\\n         asset_manager.h sensor.h; do\n  src=$(find \"$ACL_AOSP_ROOT/frameworks/native/libs\" -path \"*/include/android/$h\"\
+        \ -print -quit 2>/dev/null)\n  [ -n \"$src\" ] && cp \"$src\" \"$SYSROOT_INC/android/$h\"\ndone\nsrc=$(find \"$ACL_AOSP_ROOT/libcore\" -name jni.h -print -quit 2>/dev/null)\nif [ -n \"$src\" ];\
+        \ then\n  cp \"$src\" \"$SYSROOT_INC/jni.h\"\n  cp \"$(dirname \"$src\")/jni_md.h\" \"$SYSROOT_INC/\" 2>/dev/null || true\nfi\nsrc=$(find \"$ACL_AOSP_ROOT/frameworks/av/media/libaaudio\" -name AAudio.h\
+        \ -print -quit 2>/dev/null)\n[ -n \"$src\" ] && cp \"$src\" \"$SYSROOT_INC/aaudio/AAudio.h\"\n\"$RUNNER_TEMP/a4l/tools/stage-runtime.sh\" \\\n  --arch x86_64 \\\n  --out \"$STAGE_DIR\" \\\n  --prefix\
+        \ \"$RUNTIME_PREFIX\" \\\n  --boot-image \\\n  --cacerts \\\n  --offsets \"$OFFSETS_FILE\" \\\n  --tar \"$TAR_FILE\" \\\n  \"${EXTRA_FLAGS[@]}\"\n\"$RUNNER_TEMP/a4l/tools/stage-runtime.sh\" --check\
+        \ \"$STAGE_DIR\"\nls -lh \"$TAR_FILE\" \"$OFFSETS_FILE\"\nsha256sum \"$TAR_FILE\" \"$OFFSETS_FILE\"\nrclone copyto \"$TAR_FILE\" \\\n  \"${RCLONE_REMOTE}runtime-x86_64.tar.zst\" \\\n  --drive-root-folder-id=\"\
+        $DRIVE_FOLDER_ID\" --stats=15s\nrclone copyto \"$OFFSETS_FILE\" \\\n  \"${RCLONE_REMOTE}runtime-x86_64.bionic-offsets.h\" \\\n  --drive-root-folder-id=\"$DRIVE_FOLDER_ID\" --stats=15s\n"

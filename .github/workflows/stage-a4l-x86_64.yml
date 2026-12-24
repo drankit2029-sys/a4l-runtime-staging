@@ -286,6 +286,27 @@ jobs:
             set -u
             popd >/dev/null
           fi
+          # Populate NDK sysroot headers from synced sources: shard packs carry
+          # only sysroot fragments their targets built (run 51556295198 died
+          # compiling a4l bionic shims: android/hardware_buffer.h and
+          # android/input.h not found). stage-bionic's include line resolves
+          # framework headers from out/soong/ndk/sysroot/usr/include LAST.
+          SYSROOT_INC="$ACL_AOSP_ROOT/out/soong/ndk/sysroot/usr/include"
+          mkdir -p "$SYSROOT_INC/android" "$SYSROOT_INC/aaudio"
+          for h in hardware_buffer.h hardware_buffer_jni.h native_window.h \
+                   native_activity.h rect.h bitmap.h imagedecoder.h input.h \
+                   looper.h keycodes.h input_device.h configuration.h \
+                   asset_manager.h sensor.h; do
+            src=$(find "$ACL_AOSP_ROOT/frameworks/native/libs" -path "*/include/android/$h" -print -quit 2>/dev/null)
+            [ -n "$src" ] && cp "$src" "$SYSROOT_INC/android/$h"
+          done
+          src=$(find "$ACL_AOSP_ROOT/libcore" -name jni.h -print -quit 2>/dev/null)
+          if [ -n "$src" ]; then
+            cp "$src" "$SYSROOT_INC/jni.h"
+            cp "$(dirname "$src")/jni_md.h" "$SYSROOT_INC/" 2>/dev/null || true
+          fi
+          src=$(find "$ACL_AOSP_ROOT/frameworks/av/media/libaaudio" -name AAudio.h -print -quit 2>/dev/null)
+          [ -n "$src" ] && cp "$src" "$SYSROOT_INC/aaudio/AAudio.h"
           "$RUNNER_TEMP/a4l/tools/stage-runtime.sh" \
             --arch x86_64 \
             --out "$STAGE_DIR" \
