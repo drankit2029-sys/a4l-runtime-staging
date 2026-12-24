@@ -38,6 +38,8 @@ jobs:
           - shard: framework
             targets: >-
               framework-res libandroid_runtime libacl_graphics_jni libacl_gles_jni
+              framework-minus-apex framework-graphics ext telephony-common
+              voip-common ims-common com.android.runtime
     steps:
       - name: Reclaim runner disk space
         run: |
@@ -152,9 +154,31 @@ jobs:
           if [ "${{ matrix.shard }}" = "framework" ]; then
             [ -d bionic/libc ] && PATHS+=(bionic/libc)
             [ -d system/security/cacerts ] && PATHS+=(system/security/cacerts)
+            # stage-runtime/stage-bionic/build-host-jars also read these build
+            # outputs from the framework tree (run 51504893755 proved the
+            # final-outputs-only list insufficient: boot jar intermediates,
+            # bionic intermediates + sysroot, runtime apex linker, fonts)
+            for p in \
+              out/target/product/generic_x86_64/obj/JAVA_LIBRARIES \
+              out/target/common/obj/JAVA_LIBRARIES/framework-minus-apex_intermediates \
+              out/target/product/generic_x86_64/system/etc/fonts.xml \
+              out/target/product/generic_x86_64/system/fonts \
+              out/target/product/generic_x86_64/apex/com.android.runtime \
+              out/soong/.intermediates/bionic \
+              out/soong/.intermediates/external/libcxx \
+              out/soong/.intermediates/external/zlib \
+              out/soong/.intermediates/system/logging \
+              out/soong/ndk; do
+              [ -e "$p" ] && PATHS+=("$p")
+            done
           fi
-          tar --exclude='*.o' --exclude='*.d' --exclude='*.intermediates*' \
-              -I 'zstd -T0 -6' -cf "$OUT_TAR" "${PATHS[@]}"
+          if [ "${{ matrix.shard }}" = "art" ]; then
+            [ -e out/host/common/obj/JAVA_LIBRARIES/core-libart-hostdex_intermediates ] && \
+              PATHS+=(out/host/common/obj/JAVA_LIBRARIES/core-libart-hostdex_intermediates)
+          fi
+          # No *.o/*.intermediates excludes: stage-bionic needs crt*.o and
+          # intermediate .so files; boot jars live in *_intermediates dirs.
+          tar -I 'zstd -T0 -6' -cf "$OUT_TAR" "${PATHS[@]}"
           ls -lh "$OUT_TAR"
           rclone copyto "$OUT_TAR" \
             "${RCLONE_REMOTE}a4l-shard-${{ matrix.shard }}.tar.zst" \
@@ -163,8 +187,14 @@ jobs:
   stage-and-pack:
     needs: build-shard
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 180
     steps:
+      - name: Reclaim runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost
+          sudo docker image prune --all --force || true
+          df -h /
       - name: Install tools
         run: |
           sudo apt-get update -qq
@@ -181,7 +211,23 @@ jobs:
       - name: Download shards & merge
         run: |
           git clone --depth=1 "$A4L_REPO" "$RUNNER_TEMP/a4l"
-          mkdir -p "$RUNNER_TEMP/aosp" "$RUNNER_TEMP/stage_out"
+          mkdir -p "$RUNNER_TEMP/aosp" "$RUNNER_TEMP/stage_out" "$HOME/.local/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/.local/bin/repo"
+          chmod +x "$HOME/.local/bin/repo"
+          export PATH="$HOME/.local/bin:$PATH"
+          # Sync full sources first: stage-runtime/stage-bionic/build-host-jars
+          # read prebuilts (clang, jdk, sdk d8), NOTICE files, font sources and
+          # include trees that shard tarballs do not carry (run 51504893755
+          # stage-and-pack proved a zero-sync merge cannot satisfy them).
+          PINNED_MANIFEST="$RUNNER_TEMP/a4l/tools/aosp/manifests/${AOSP_BRANCH}-pinned.xml"
+          cd "$RUNNER_TEMP/aosp"
+          repo init -u "$AOSP_MANIFEST_URL" -b "$AOSP_BRANCH" --depth=1
+          cp -f "$PINNED_MANIFEST" .repo/manifests/
+          repo init -m "$(basename "$PINNED_MANIFEST")" --depth=1
+          repo sync -c -j4 --no-tags --no-clone-bundle
+          rm -rf .repo
+          cd "$RUNNER_TEMP"
+          df -h /
           for shard in art framework; do
             rclone copyto \
               "${RCLONE_REMOTE}a4l-shard-${shard}.tar.zst" \
@@ -198,6 +244,15 @@ jobs:
           OFFSETS_FILE="$RUNNER_TEMP/stage_out/runtime-x86_64.bionic-offsets.h"
           EXTRA_FLAGS=()
           [ "$INCLUDE_WEBVIEW" = "1" ] && EXTRA_FLAGS+=(--webview)
+          # If the framework shard did not produce target fonts outputs,
+          # synthesize the layout stage-runtime copies from, from sources.
+          SYS_PATCH="$ACL_AOSP_ROOT/out/target/product/generic_x86_64/system"
+          if [ ! -f "$SYS_PATCH/etc/fonts.xml" ]; then
+            mkdir -p "$SYS_PATCH/etc" "$SYS_PATCH/fonts"
+            [ -f "$ACL_AOSP_ROOT/frameworks/base/data/fonts/fonts.xml" ] && cp "$ACL_AOSP_ROOT/frameworks/base/data/fonts/fonts.xml" "$SYS_PATCH/etc/fonts.xml"
+            cp "$ACL_AOSP_ROOT/external/roboto-fonts"/*.ttf "$SYS_PATCH/fonts/" 2>/dev/null || true
+            cp "$ACL_AOSP_ROOT/frameworks/base/data/fonts"/*.ttf "$SYS_PATCH/fonts/" 2>/dev/null || true
+          fi
           "$RUNNER_TEMP/a4l/tools/stage-runtime.sh" \
             --arch x86_64 \
             --out "$STAGE_DIR" \
