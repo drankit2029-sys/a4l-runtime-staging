@@ -69,6 +69,14 @@ jobs:
             libc6-dev-i386 lib32ncurses-dev x11proto-core-dev libx11-dev \
             lib32z1-dev libgl1-mesa-dev libxml2-utils xsltproc unzip fontconfig \
             python3 rsync zstd rclone
+          sudo apt-get install -y -qq libncurses5 libtinfo5 || true
+          # AOSP's prebuilt llvm-rs-cc (RenderScript) links libncurses.so.5,
+          # absent on Ubuntu 24.04 (only .so.6 ships): run 51486818881's
+          # framework shard reached 80% then died on exactly this loader
+          # error. Compat symlinks only when the real .so.5 is missing.
+          [ -e /usr/lib/x86_64-linux-gnu/libncurses.so.5 ] || sudo ln -s /usr/lib/x86_64-linux-gnu/libncurses.so.6 /usr/lib/x86_64-linux-gnu/libncurses.so.5 || true
+          [ -e /usr/lib/x86_64-linux-gnu/libtinfo.so.5 ] || sudo ln -s /usr/lib/x86_64-linux-gnu/libtinfo.so.6 /usr/lib/x86_64-linux-gnu/libtinfo.so.5 || true
+          sudo ldconfig || true
       - name: Configure rclone from secret
         env:
           RCLONE_CONFIG_RAW: ${{ secrets.RCLONE_CONFIG }}
