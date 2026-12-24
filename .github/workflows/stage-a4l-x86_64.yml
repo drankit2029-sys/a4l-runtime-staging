@@ -121,9 +121,12 @@ jobs:
           # shellcheck disable=SC1091
           source build/envsetup.sh
           lunch aosp_x86_64-eng
-          set -u
+          # Keep nounset off through m: the m function re-enters envsetup/gettop
+          # (TOP) code. Restoring set -u before m caused run 51476377138 to die
+          # with "TOP: unbound variable" on both shards after the lunch dump.
           # shellcheck disable=SC2086
           m -j"$JOBS" ${{ matrix.targets }}
+          set -u
           df -h /
       - name: Pack & upload shard outputs to Google Drive
         run: |
