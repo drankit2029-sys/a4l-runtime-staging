@@ -1,168 +1,210 @@
-# SPDX-License-Identifier: Apache-2.0
-# One-time a4l x86_64 runtime staging on a GitHub-hosted x86_64 runner.
-# Manual dispatch only (workflow_dispatch) -- an AOSP sync + Soong build job easily
-# runs for hours, so it must never be triggered by a push.
-name: stage-a4l-x86_64
-
+name: Stage a4l x86_64 runtime (2-shard)
 on:
   workflow_dispatch:
     inputs:
       include_webview:
-        description: "Pass --webview to stage-runtime.sh (adds ~100 MB)"
-        type: boolean
-        default: false
-
+        description: "Pass --webview to stage-runtime.sh"
+        required: false
+        default: "0"
+      drive_folder_id:
+        description: "Google Drive destination folder ID"
+        required: false
+        default: "169FhS-NKU6hjR9vBFBFIZ8B1seJOFUT9"
 permissions:
   contents: read
-
-concurrency:
-  group: stage-a4l-x86_64
-  cancel-in-progress: false
-
+env:
+  A4L_REPO: https://github.com/android-4-linux/a4l.git
+  AOSP_MANIFEST_URL: https://android.googlesource.com/platform/manifest
+  AOSP_BRANCH: android-13.0.0_r84
+  RUNTIME_PREFIX: /tmp/a4l_runtime
+  DRIVE_FOLDER_ID: ${{ inputs.drive_folder_id }}
+  INCLUDE_WEBVIEW: ${{ inputs.include_webview }}
+  GOMEMLIMIT: 10GiB
+  SOONG_GEN_COMPDB: "0"
+  ART_BUILD_HOST_DEBUG: "false"
+  JOBS: "2"
 jobs:
-  stage:
-    name: Stage a4l x86_64 runtime (AOSP android-13.0.0_r84)
-    # Pin the image (same reason as android-4-linux/a4l's own CI): ubuntu-latest
-    # floats and its toolchain/glibc move underneath the AOSP build. ubuntu-24.04
-    # standard runners are x86_64 (4 vCPU / 16 GB RAM).
+  build-shard:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: art
+            targets: >-
+              build-art-host libart-compiler libjavacore libopenjdk
+              libnativehelper libopenjdkjvm libjavacrypto
+          - shard: framework
+            targets: >-
+              framework-res libandroid_runtime libacl_graphics_jni libacl_gles_jni
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Runner info
+      - name: Reclaim runner disk space
         run: |
-          uname -m
-          nproc
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost
+          sudo docker image prune --all --force || true
+          df -h /
+      - name: Configure zram swap (keeps disk free for out/)
+        run: |
+          sudo swapoff -a || true
+          if sudo modprobe zram && sudo zramctl /dev/zram0 --algorithm zstd --size 16G; then
+            sudo mkswap /dev/zram0
+            sudo swapon -p 100 /dev/zram0
+            echo "zram enabled (16G zstd)"
+          else
+            echo "zram unavailable; falling back to 4G swapfile"
+            sudo fallocate -l 4G /a4l.swap
+            sudo chmod 600 /a4l.swap
+            sudo mkswap /a4l.swap
+            sudo swapon /a4l.swap
+          fi
           free -h
-          df -h / "$GITHUB_WORKSPACE"
-
-      - name: Free disk space
-        # The synced AOSP tree + Soong out/ need ~60-120 GB. The runner image's
-        # preinstalled Android SDK, .NET and GHC toolchains are unused here
-        # (same removals as android-4-linux/a4l's present job).
-        run: |
           df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
-          sudo rm -rf /usr/local/lib/heroku /opt/codeql /usr/local/lib/R \
-            /usr/local/share/boost /opt/google-cloud-sdk 2>/dev/null || true
-          # Hosted toolcache (multi-version Python/Node/Go/Ruby/JDKs): unused here --
-          # system python3 and /usr/lib/jvm Temurin 17 are kept, and Soong builds
-          # with the tree's own prebuilts/jdk. Actions' JS steps use the runner's
-          # bundled node, not the toolcache.
-          sudo rm -rf "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}"/* \
-            "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}"/.[!.]* 2>/dev/null || true
-          sudo rm -rf /opt/acttoolcache 2>/dev/null || true
-          df -h /
-
-      - name: Install AOSP build prerequisites
-        timeout-minutes: 20
+      - name: Install build & staging dependencies
         run: |
-          apt_opts="-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
-          for attempt in 1 2 3; do
-            # shellcheck disable=SC2086
-            timeout 240 sudo apt-get update -qq $apt_opts || true
-            # shellcheck disable=SC2086
-            if timeout 300 sudo apt-get install -y $apt_opts \
-                 git gnupg flex bison gperf build-essential zip curl \
-                 zlib1g-dev python3 rsync zstd libssl-dev libncurses-dev \
-                 libxml2 libxml2-utils xsltproc libx11-dev libgl1-mesa-dev \
-                 g++-multilib x11proto-core-dev lib32z1-dev libglu1-mesa-dev \
-                 rclone; then
-              sudo rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb 2>/dev/null || true
-              df -h /
-              exit 0
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            git-core gnupg flex bison build-essential zip curl zlib1g-dev \
+            libc6-dev-i386 lib32ncurses-dev x11proto-core-dev libx11-dev \
+            lib32z1-dev libgl1-mesa-dev libxml2-utils xsltproc unzip fontconfig \
+            python3 rsync zstd rclone
+      - name: Configure rclone from secret
+        env:
+          RCLONE_CONFIG_RAW: ${{ secrets.RCLONE_CONFIG }}
+        run: |
+          mkdir -p ~/.config/rclone
+          printf '%s\n' "$RCLONE_CONFIG_RAW" > ~/.config/rclone/rclone.conf
+          REMOTE="$(rclone listremotes | head -n1)"
+          [ -n "$REMOTE" ] || { echo "No remote found in RCLONE_CONFIG"; exit 1; }
+          echo "RCLONE_REMOTE=$REMOTE" >> "$GITHUB_ENV"
+      - name: Clone a4l & sync pinned AOSP tree
+        run: |
+          git clone --depth=1 "$A4L_REPO" "$RUNNER_TEMP/a4l"
+          PINNED_MANIFEST="$RUNNER_TEMP/a4l/tools/aosp/manifests/${AOSP_BRANCH}-pinned.xml"
+          [ -f "$PINNED_MANIFEST" ] || { echo "Missing manifest: $PINNED_MANIFEST"; exit 1; }
+          mkdir -p "$HOME/.local/bin" "$RUNNER_TEMP/aosp"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/.local/bin/repo"
+          chmod +x "$HOME/.local/bin/repo"
+          export PATH="$HOME/.local/bin:$PATH"
+          cd "$RUNNER_TEMP/aosp"
+          repo init -u "$AOSP_MANIFEST_URL" -b "$AOSP_BRANCH" --depth=1
+          cp -f "$PINNED_MANIFEST" .repo/manifests/
+          repo init -m "$(basename "$PINNED_MANIFEST")" --depth=1
+          repo sync -c -j4 --no-tags --no-clone-bundle
+          # Apply required a4l patches before dropping .repo
+          for entry in \
+            "libcore:$RUNNER_TEMP/a4l/tools/aosp/patches/libcore-host-musl-sigrtmin.patch" \
+            "external/skia:$RUNNER_TEMP/a4l/tools/aosp/patches/external-skia-host-vulkan.patch"; do
+            sub="${entry%%:*}"
+            pfile="${entry#*:}"
+            if [ -f "$pfile" ] && [ -d "$sub" ]; then
+              git -C "$sub" apply --check -R "$pfile" 2>/dev/null || git -C "$sub" apply "$pfile"
             fi
-            echo "apt attempt ${attempt} failed or timed out; retrying"
-            sleep 15
           done
-          echo "apt failed three times" >&2
-          exit 1
-
-      - name: Configure git and Java for the AOSP build
-        run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git config --global --add safe.directory '*'
-          # android-13 builds with JDK 17 (the tree also ships prebuilts/jdk).
-          # Prefer the image's system Temurin 17; the hosted toolcache copy was
-          # deleted with the disk-freeing step, so only use JAVA_HOME_17_X64
-          # when its java binary actually exists.
-          if [ -x /usr/lib/jvm/temurin-17-jdk-amd64/bin/java ]; then
-            echo "JAVA_HOME=/usr/lib/jvm/temurin-17-jdk-amd64" >> "$GITHUB_ENV"
-          elif [ -n "${JAVA_HOME_17_X64:-}" ] && [ -x "$JAVA_HOME_17_X64/bin/java" ]; then
-            echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
-          fi
-          java -version 2>&1 | head -3 || true
-          repo version 2>/dev/null || echo "repo tool: fetched by the staging script"
-
-      - name: Stage a4l x86_64 runtime (sync AOSP, build, pack)
-        timeout-minutes: 330
-        # shell: bash is -eo pipefail; the explicit set -o pipefail below keeps
-        # a failing staging script from being masked by tee's exit status
-        # (run 51418108702: script died in envsetup, step falsely succeeded).
-        shell: bash
-        env:
-          INCLUDE_WEBVIEW: ${{ inputs.include_webview && '1' || '0' }}
-          # 145 GB runner: sync fills ~105 GB, so reclaim project git object
-          # stores after patching or out/ has no room to build into.
-          RECLAIM_GIT_OBJECTS: "1"
-          # 15 GiB RAM < AOSP's ~16 GB minimum: runs 2-4 died SIGTERM (OOM)
-          # in Soong bootstrap. Add swap at build start (after reclaim),
-          # halve parallelism, and cap Go heap growth (soong_build/go tests
-          # honor GOMEMLIMIT) so GC trades CPU for resident memory.
-          ADD_SWAP_GB: "12"
-          JOBS: "2"
-          GOMEMLIMIT: "10GiB"
-        run: |
-          set -o pipefail
-          chmod +x stage_a4l_runtime_x86_64.sh
+          # Reclaim git metadata + unused prebuilts (keep *.bp/*.mk/*.bzl for Soong)
+          rm -rf .repo
+          find . -type d -name ".git" -prune -exec rm -rf {} + 2>/dev/null || true
+          find cts sdk developers docs external/chromium-webview/prebuilt \
+               prebuilts/android-emulator prebuilts/qemu-kernel \
+               prebuilts/clang/host/darwin-x86 prebuilts/rust/darwin-x86 \
+               prebuilts/go/darwin-x86 prebuilts/build-tools/darwin-x86 \
+               prebuilts/gcc/linux-x86/arm prebuilts/gcc/linux-x86/aarch64 \
+               -type f ! -name '*.bp' ! -name '*.mk' ! -name '*.bzl' -delete 2>/dev/null || true
+          ACL_AOSP_ROOT="$RUNNER_TEMP/aosp" "$RUNNER_TEMP/a4l/tools/sync-aosp-jni.sh"
           df -h /
-          ./stage_a4l_runtime_x86_64.sh 2>&1 | tee stage.log
+      - name: Build shard (${{ matrix.shard }})
+        run: |
+          export ACL_AOSP_ROOT="$RUNNER_TEMP/aosp"
+          cd "$ACL_AOSP_ROOT"
+          set +u
+          # shellcheck disable=SC1091
+          source build/envsetup.sh
+          lunch aosp_x86_64-eng
+          set -u
+          # shellcheck disable=SC2086
+          m -j"$JOBS" ${{ matrix.targets }}
           df -h /
-
-      - name: Record outputs and checksums
-        if: success()
+      - name: Pack & upload shard outputs to Google Drive
         run: |
-          ls -lh a4l_stage_out/runtime-x86_64.tar.zst a4l_stage_out/runtime-x86_64.bionic-offsets.h
-          sha256sum a4l_stage_out/runtime-x86_64.tar.zst a4l_stage_out/runtime-x86_64.bionic-offsets.h | tee a4l_stage_out/SHA256SUMS
-          {
-            echo "### a4l x86_64 runtime staged"
-            echo ""
-            echo '```'
-            sha256sum a4l_stage_out/runtime-x86_64.tar.zst a4l_stage_out/runtime-x86_64.bionic-offsets.h
-            ls -lh a4l_stage_out/runtime-x86_64.tar.zst a4l_stage_out/runtime-x86_64.bionic-offsets.h
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Preserve outputs as a workflow artifact (fallback)
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: a4l-runtime-x86_64
-          path: |
-            a4l_stage_out/runtime-x86_64.tar.zst
-            a4l_stage_out/runtime-x86_64.bionic-offsets.h
-            a4l_stage_out/SHA256SUMS
-          # .tar.zst is already compressed; store the zip uncompressed.
-          compression-level: 0
-          retention-days: 7
-
-      - name: Upload outputs to Google Drive
-        timeout-minutes: 30
-        env:
-          RCLONE_CONFIG: ${{ secrets.RCLONE_CONFIG }}
-        run: |
-          if [ -z "$RCLONE_CONFIG" ]; then
-            echo "::error::RCLONE_CONFIG secret is not set on this repo -- Drive upload skipped (artifact above is preserved for 7 days)."
-            exit 1
+          cd "$RUNNER_TEMP/aosp"
+          OUT_TAR="$RUNNER_TEMP/a4l-shard-${{ matrix.shard }}.tar.zst"
+          PATHS=()
+          for p in \
+            out/host/linux-x86/bin \
+            out/host/linux-x86/lib \
+            out/host/linux-x86/lib64 \
+            out/host/linux-x86/framework \
+            out/host/linux-x86/etc \
+            out/host/linux-x86/apex \
+            out/target/product/generic_x86_64/system/framework \
+            out/target/product/generic_x86_64/system/etc/security/cacerts; do
+            [ -e "$p" ] && PATHS+=("$p")
+          done
+          if [ "${{ matrix.shard }}" = "framework" ]; then
+            [ -d bionic/libc ] && PATHS+=(bionic/libc)
+            [ -d system/security/cacerts ] && PATHS+=(system/security/cacerts)
           fi
-          mkdir -p "$HOME/.config/rclone"
-          printf '%s\n' "$RCLONE_CONFIG" > "$HOME/.config/rclone/rclone.conf"
-          chmod 600 "$HOME/.config/rclone/rclone.conf"
-          # Config carries root_folder_id=169FhS-NKU6hjR9vBFBFIZ8B1seJOFUT9 ("Teleprompter v2.0.0").
-          rclone lsd gdrive:
-          rclone copy a4l_stage_out/runtime-x86_64.tar.zst gdrive: -v --stats=30s
-          rclone copy a4l_stage_out/runtime-x86_64.bionic-offsets.h gdrive: -v
-          echo "=== Drive folder contents ==="
-          rclone lsl gdrive:
+          tar --exclude='*.o' --exclude='*.d' --exclude='*.intermediates*' \
+              -I 'zstd -T0 -6' -cf "$OUT_TAR" "${PATHS[@]}"
+          ls -lh "$OUT_TAR"
+          rclone copyto "$OUT_TAR" \
+            "${RCLONE_REMOTE}a4l-shard-${{ matrix.shard }}.tar.zst" \
+            --drive-root-folder-id="$DRIVE_FOLDER_ID" \
+            --stats=15s
+  stage-and-pack:
+    needs: build-shard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends git curl zstd rclone python3
+      - name: Configure rclone from secret
+        env:
+          RCLONE_CONFIG_RAW: ${{ secrets.RCLONE_CONFIG }}
+        run: |
+          mkdir -p ~/.config/rclone
+          printf '%s\n' "$RCLONE_CONFIG_RAW" > ~/.config/rclone/rclone.conf
+          REMOTE="$(rclone listremotes | head -n1)"
+          [ -n "$REMOTE" ] || { echo "No remote found in RCLONE_CONFIG"; exit 1; }
+          echo "RCLONE_REMOTE=$REMOTE" >> "$GITHUB_ENV"
+      - name: Download shards & merge
+        run: |
+          git clone --depth=1 "$A4L_REPO" "$RUNNER_TEMP/a4l"
+          mkdir -p "$RUNNER_TEMP/aosp" "$RUNNER_TEMP/stage_out"
+          for shard in art framework; do
+            rclone copyto \
+              "${RCLONE_REMOTE}a4l-shard-${shard}.tar.zst" \
+              "$RUNNER_TEMP/a4l-shard-${shard}.tar.zst" \
+              --drive-root-folder-id="$DRIVE_FOLDER_ID" \
+              --stats=15s
+            tar -I zstd -xf "$RUNNER_TEMP/a4l-shard-${shard}.tar.zst" -C "$RUNNER_TEMP/aosp"
+          done
+      - name: Run stage-runtime.sh & upload final bundle
+        run: |
+          export ACL_AOSP_ROOT="$RUNNER_TEMP/aosp"
+          STAGE_DIR="$RUNNER_TEMP/stage_out/runtime-x86_64"
+          TAR_FILE="$RUNNER_TEMP/stage_out/runtime-x86_64.tar.zst"
+          OFFSETS_FILE="$RUNNER_TEMP/stage_out/runtime-x86_64.bionic-offsets.h"
+          EXTRA_FLAGS=()
+          [ "$INCLUDE_WEBVIEW" = "1" ] && EXTRA_FLAGS+=(--webview)
+          "$RUNNER_TEMP/a4l/tools/stage-runtime.sh" \
+            --arch x86_64 \
+            --out "$STAGE_DIR" \
+            --prefix "$RUNTIME_PREFIX" \
+            --boot-image \
+            --cacerts \
+            --offsets "$OFFSETS_FILE" \
+            --tar "$TAR_FILE" \
+            "${EXTRA_FLAGS[@]}"
+          "$RUNNER_TEMP/a4l/tools/stage-runtime.sh" --check "$STAGE_DIR"
+          ls -lh "$TAR_FILE" "$OFFSETS_FILE"
+          sha256sum "$TAR_FILE" "$OFFSETS_FILE"
+          rclone copyto "$TAR_FILE" \
+            "${RCLONE_REMOTE}runtime-x86_64.tar.zst" \
+            --drive-root-folder-id="$DRIVE_FOLDER_ID" --stats=15s
+          rclone copyto "$OFFSETS_FILE" \
+            "${RCLONE_REMOTE}runtime-x86_64.bionic-offsets.h" \
+            --drive-root-folder-id="$DRIVE_FOLDER_ID" --stats=15s
