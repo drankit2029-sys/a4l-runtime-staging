@@ -77,9 +77,13 @@ jobs:
         \ stable NDK headers live in\n# frameworks/native/include/android/ in r84, not only libs/*/include\n# (rescue run 51562203102 still missed input.h/hardware_buffer_jni.h).\nSYSROOT_INC=\"$ACL_AOSP_ROOT/out/soong/ndk/sysroot/usr/include\"\
         \nmkdir -p \"$SYSROOT_INC/android\" \"$SYSROOT_INC/aaudio\"\nfor h in hardware_buffer.h hardware_buffer_jni.h native_window.h \\\n         native_activity.h rect.h bitmap.h imagedecoder.h input.h\
         \ \\\n         looper.h keycodes.h input_device.h configuration.h \\\n         asset_manager.h sensor.h; do\n  src=$(find \"$ACL_AOSP_ROOT/frameworks/native\" -path \"*/include/android/$h\" -print\
-        \ -quit 2>/dev/null)\n  [ -n \"$src\" ] && cp \"$src\" \"$SYSROOT_INC/android/$h\"\ndone\nsrc=$(find \"$ACL_AOSP_ROOT/libcore\" -name jni.h -print -quit 2>/dev/null)\nif [ -n \"$src\" ]; then\n\
-        \  cp \"$src\" \"$SYSROOT_INC/jni.h\"\n  cp \"$(dirname \"$src\")/jni_md.h\" \"$SYSROOT_INC/\" 2>/dev/null || true\nfi\nsrc=$(find \"$ACL_AOSP_ROOT/frameworks/av/media/libaaudio\" -name AAudio.h\
-        \ -print -quit 2>/dev/null)\n[ -n \"$src\" ] && cp \"$src\" \"$SYSROOT_INC/aaudio/AAudio.h\"\n\"$RUNNER_TEMP/a4l/tools/stage-runtime.sh\" \\\n  --arch x86_64 \\\n  --out \"$STAGE_DIR\" \\\n  --prefix\
-        \ \"$RUNTIME_PREFIX\" \\\n  --boot-image \\\n  --cacerts \\\n  --offsets \"$OFFSETS_FILE\" \\\n  --tar \"$TAR_FILE\" \\\n  \"${EXTRA_FLAGS[@]}\"\n\"$RUNNER_TEMP/a4l/tools/stage-runtime.sh\" --check\
-        \ \"$STAGE_DIR\"\nls -lh \"$TAR_FILE\" \"$OFFSETS_FILE\"\nsha256sum \"$TAR_FILE\" \"$OFFSETS_FILE\"\nrclone copyto \"$TAR_FILE\" \\\n  \"${RCLONE_REMOTE}runtime-x86_64.tar.zst\" \\\n  --drive-root-folder-id=\"\
-        $DRIVE_FOLDER_ID\" --stats=15s\nrclone copyto \"$OFFSETS_FILE\" \\\n  \"${RCLONE_REMOTE}runtime-x86_64.bionic-offsets.h\" \\\n  --drive-root-folder-id=\"$DRIVE_FOLDER_ID\" --stats=15s\n"
+        \ -quit 2>/dev/null)\n  [ -n \"$src\" ] && cp \"$src\" \"$SYSROOT_INC/android/$h\"\ndone\n# jni.h: in r84 it lives in system/libnativehelper/include_jni/\n# (rescue run 51562203102's libcore-only\
+        \ find matched nothing);\n# JDK prebuilts are the fallback (jni_md.h sits in its linux/ subdir).\nfor cand in \\\n  \"$ACL_AOSP_ROOT/system/libnativehelper/include_jni/jni.h\" \\\n  \"$ACL_AOSP_ROOT/prebuilts/jdk/jdk17/linux-x86/include/jni.h\"\
+        \ \\\n  \"$ACL_AOSP_ROOT/prebuilts/jdk/jdk11/linux-x86/include/jni.h\"; do\n  if [ -f \"$cand\" ]; then\n    cp \"$cand\" \"$SYSROOT_INC/jni.h\"\n    jni_dir=$(dirname \"$cand\")\n    [ -f \"$jni_dir/jni_md.h\"\
+        \ ] && cp \"$jni_dir/jni_md.h\" \"$SYSROOT_INC/jni_md.h\"\n    [ -f \"$jni_dir/linux/jni_md.h\" ] && cp \"$jni_dir/linux/jni_md.h\" \"$SYSROOT_INC/jni_md.h\"\n    break\n  fi\ndone\nif [ ! -f \"\
+        $SYSROOT_INC/jni.h\" ]; then\n  src=$(find \"$ACL_AOSP_ROOT/libcore\" \"$ACL_AOSP_ROOT/system/libnativehelper\" -name jni.h -print -quit 2>/dev/null)\n  [ -n \"$src\" ] && cp \"$src\" \"$SYSROOT_INC/jni.h\"\
+        \nfi\nsrc=$(find \"$ACL_AOSP_ROOT/frameworks/av/media/libaaudio\" -name AAudio.h -print -quit 2>/dev/null)\n[ -n \"$src\" ] && cp \"$src\" \"$SYSROOT_INC/aaudio/AAudio.h\"\n\"$RUNNER_TEMP/a4l/tools/stage-runtime.sh\"\
+        \ \\\n  --arch x86_64 \\\n  --out \"$STAGE_DIR\" \\\n  --prefix \"$RUNTIME_PREFIX\" \\\n  --boot-image \\\n  --cacerts \\\n  --offsets \"$OFFSETS_FILE\" \\\n  --tar \"$TAR_FILE\" \\\n  \"${EXTRA_FLAGS[@]}\"\
+        \n\"$RUNNER_TEMP/a4l/tools/stage-runtime.sh\" --check \"$STAGE_DIR\"\nls -lh \"$TAR_FILE\" \"$OFFSETS_FILE\"\nsha256sum \"$TAR_FILE\" \"$OFFSETS_FILE\"\nrclone copyto \"$TAR_FILE\" \\\n  \"${RCLONE_REMOTE}runtime-x86_64.tar.zst\"\
+        \ \\\n  --drive-root-folder-id=\"$DRIVE_FOLDER_ID\" --stats=15s\nrclone copyto \"$OFFSETS_FILE\" \\\n  \"${RCLONE_REMOTE}runtime-x86_64.bionic-offsets.h\" \\\n  --drive-root-folder-id=\"$DRIVE_FOLDER_ID\"\
+        \ --stats=15s\n"
