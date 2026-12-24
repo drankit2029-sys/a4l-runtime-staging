@@ -102,15 +102,12 @@ jobs:
               git -C "$sub" apply --check -R "$pfile" 2>/dev/null || git -C "$sub" apply "$pfile"
             fi
           done
-          # Reclaim git metadata + unused prebuilts (keep *.bp/*.mk/*.bzl for Soong)
+          # Reclaim git metadata only. Do NOT prune source/prebuilt files by
+          # extension: run 51481648074's prune deleted .aidl/source files under
+          # cts etc. that Soong's module graph needs, failing analysis with
+          # "depends on undefined module" errors (binder_ndk compat test).
           rm -rf .repo
           find . -type d -name ".git" -prune -exec rm -rf {} + 2>/dev/null || true
-          find cts sdk developers docs external/chromium-webview/prebuilt \
-               prebuilts/android-emulator prebuilts/qemu-kernel \
-               prebuilts/clang/host/darwin-x86 prebuilts/rust/darwin-x86 \
-               prebuilts/go/darwin-x86 prebuilts/build-tools/darwin-x86 \
-               prebuilts/gcc/linux-x86/arm prebuilts/gcc/linux-x86/aarch64 \
-               -type f ! -name '*.bp' ! -name '*.mk' ! -name '*.bzl' -delete 2>/dev/null || true
           ACL_AOSP_ROOT="$RUNNER_TEMP/aosp" "$RUNNER_TEMP/a4l/tools/sync-aosp-jni.sh"
           df -h /
       - name: Build shard (${{ matrix.shard }})
