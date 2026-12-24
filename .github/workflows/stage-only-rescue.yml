@@ -1,0 +1,79 @@
+name: Stage-only rescue (reuse shard tarballs)
+'on':
+  workflow_dispatch:
+    inputs:
+      include_webview:
+        description: Pass --webview to stage-runtime.sh
+        required: false
+        default: '0'
+      drive_folder_id:
+        description: Google Drive destination folder ID
+        required: false
+        default: 169FhS-NKU6hjR9vBFBFIZ8B1seJOFUT9
+permissions:
+  contents: read
+env:
+  A4L_REPO: https://github.com/android-4-linux/a4l.git
+  AOSP_MANIFEST_URL: https://android.googlesource.com/platform/manifest
+  AOSP_BRANCH: android-13.0.0_r84
+  RUNTIME_PREFIX: /tmp/a4l_runtime
+  DRIVE_FOLDER_ID: ${{ inputs.drive_folder_id }}
+  INCLUDE_WEBVIEW: ${{ inputs.include_webview }}
+  GOMEMLIMIT: 10GiB
+  SOONG_GEN_COMPDB: '0'
+  ART_BUILD_HOST_DEBUG: 'false'
+  JOBS: '2'
+jobs:
+  stage-and-pack:
+    needs: build-shard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+    - name: Reclaim runner disk space
+      run: "sudo rm -rf /usr/share/dotnet /usr/local/lib/android /usr/local/.ghcup \\\n            /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost\nsudo docker image prune --all --force\
+        \ || true\ndf -h /\n"
+    - name: Configure zram swap (keeps disk free for out/)
+      run: "sudo swapoff -a || true\nif sudo modprobe zram && sudo zramctl /dev/zram0 --algorithm zstd --size 16G; then\n  sudo mkswap /dev/zram0\n  sudo swapon -p 100 /dev/zram0\n  echo \"zram enabled\
+        \ (16G zstd)\"\nelse\n  echo \"zram unavailable; falling back to 4G swapfile\"\n  sudo fallocate -l 4G /a4l.swap\n  sudo chmod 600 /a4l.swap\n  sudo mkswap /a4l.swap\n  sudo swapon /a4l.swap\nfi\n\
+        free -h\ndf -h /\n"
+    - name: Install tools
+      run: 'sudo apt-get update -qq
+
+        sudo apt-get install -y -qq --no-install-recommends git curl zstd rclone python3
+
+        '
+    - name: Configure rclone from secret
+      env:
+        RCLONE_CONFIG_RAW: ${{ secrets.RCLONE_CONFIG }}
+      run: 'mkdir -p ~/.config/rclone
+
+        printf ''%s\n'' "$RCLONE_CONFIG_RAW" > ~/.config/rclone/rclone.conf
+
+        REMOTE="$(rclone listremotes | head -n1)"
+
+        [ -n "$REMOTE" ] || { echo "No remote found in RCLONE_CONFIG"; exit 1; }
+
+        echo "RCLONE_REMOTE=$REMOTE" >> "$GITHUB_ENV"
+
+        '
+    - name: Download shards & merge
+      run: "git clone --depth=1 \"$A4L_REPO\" \"$RUNNER_TEMP/a4l\"\nmkdir -p \"$RUNNER_TEMP/aosp\" \"$RUNNER_TEMP/stage_out\" \"$HOME/.local/bin\"\ncurl -fsSL https://storage.googleapis.com/git-repo-downloads/repo\
+        \ -o \"$HOME/.local/bin/repo\"\nchmod +x \"$HOME/.local/bin/repo\"\nexport PATH=\"$HOME/.local/bin:$PATH\"\n# Sync full sources first: stage-runtime/stage-bionic/build-host-jars\n# read prebuilts\
+        \ (clang, jdk, sdk d8), NOTICE files, font sources and\n# include trees that shard tarballs do not carry (run 51504893755\n# stage-and-pack proved a zero-sync merge cannot satisfy them).\nPINNED_MANIFEST=\"\
+        $RUNNER_TEMP/a4l/tools/aosp/manifests/${AOSP_BRANCH}-pinned.xml\"\ncd \"$RUNNER_TEMP/aosp\"\nrepo init -u \"$AOSP_MANIFEST_URL\" -b \"$AOSP_BRANCH\" --depth=1\ncp -f \"$PINNED_MANIFEST\" .repo/manifests/\n\
+        repo init -m \"$(basename \"$PINNED_MANIFEST\")\" --depth=1\nrepo sync -c -j4 --no-tags --no-clone-bundle\nrm -rf .repo\ncd \"$RUNNER_TEMP\"\ndf -h /\nfor shard in art framework; do\n  rclone copyto\
+        \ \\\n    \"${RCLONE_REMOTE}a4l-shard-${shard}.tar.zst\" \\\n    \"$RUNNER_TEMP/a4l-shard-${shard}.tar.zst\" \\\n    --drive-root-folder-id=\"$DRIVE_FOLDER_ID\" \\\n    --stats=15s\n  tar -I zstd\
+        \ -xf \"$RUNNER_TEMP/a4l-shard-${shard}.tar.zst\" -C \"$RUNNER_TEMP/aosp\"\ndone\n"
+    - name: Run stage-runtime.sh & upload final bundle
+      run: "export ACL_AOSP_ROOT=\"$RUNNER_TEMP/aosp\"\nSTAGE_DIR=\"$RUNNER_TEMP/stage_out/runtime-x86_64\"\nTAR_FILE=\"$RUNNER_TEMP/stage_out/runtime-x86_64.tar.zst\"\nOFFSETS_FILE=\"$RUNNER_TEMP/stage_out/runtime-x86_64.bionic-offsets.h\"\
+        \nEXTRA_FLAGS=()\n[ \"$INCLUDE_WEBVIEW\" = \"1\" ] && EXTRA_FLAGS+=(--webview)\n# If the framework shard did not produce target fonts outputs,\n# synthesize the layout stage-runtime copies from,\
+        \ from sources.\nSYS_PATCH=\"$ACL_AOSP_ROOT/out/target/product/generic_x86_64/system\"\nif [ ! -f \"$SYS_PATCH/etc/fonts.xml\" ]; then\n  mkdir -p \"$SYS_PATCH/etc\" \"$SYS_PATCH/fonts\"\n  [ -f\
+        \ \"$ACL_AOSP_ROOT/frameworks/base/data/fonts/fonts.xml\" ] && cp \"$ACL_AOSP_ROOT/frameworks/base/data/fonts/fonts.xml\" \"$SYS_PATCH/etc/fonts.xml\"\n  cp \"$ACL_AOSP_ROOT/external/roboto-fonts\"\
+        /*.ttf \"$SYS_PATCH/fonts/\" 2>/dev/null || true\n  cp \"$ACL_AOSP_ROOT/frameworks/base/data/fonts\"/*.ttf \"$SYS_PATCH/fonts/\" 2>/dev/null || true\nfi\n# stage-bionic needs NON-apex crtbegin_dynamic/crtend_android\
+        \ objects;\n# shard builds may only produce apex10000 variants (runs\n# 51504893755/51525853587 packed only _apex10000 crt objects).\n# Build the plain variants here from synced sources when absent.\n\
+        CRT_PRESENT=\"$ACL_AOSP_ROOT/out/soong/.intermediates/bionic/libc/crtbegin_dynamic/android_x86_64/crtbegin_dynamic.o\"\nif [ ! -e \"$CRT_PRESENT\" ]; then\n  echo \"Building crtbegin_dynamic/crtend_android\
+        \ in stage job...\"\n  pushd \"$ACL_AOSP_ROOT\" >/dev/null\n  set +u\n  # shellcheck disable=SC1091\n  source build/envsetup.sh\n  lunch aosp_x86_64-eng\n  m -j\"$JOBS\" crtbegin_dynamic crtend_android\n\
+        \  set -u\n  popd >/dev/null\nfi\n\"$RUNNER_TEMP/a4l/tools/stage-runtime.sh\" \\\n  --arch x86_64 \\\n  --out \"$STAGE_DIR\" \\\n  --prefix \"$RUNTIME_PREFIX\" \\\n  --boot-image \\\n  --cacerts\
+        \ \\\n  --offsets \"$OFFSETS_FILE\" \\\n  --tar \"$TAR_FILE\" \\\n  \"${EXTRA_FLAGS[@]}\"\n\"$RUNNER_TEMP/a4l/tools/stage-runtime.sh\" --check \"$STAGE_DIR\"\nls -lh \"$TAR_FILE\" \"$OFFSETS_FILE\"\
+        \nsha256sum \"$TAR_FILE\" \"$OFFSETS_FILE\"\nrclone copyto \"$TAR_FILE\" \\\n  \"${RCLONE_REMOTE}runtime-x86_64.tar.zst\" \\\n  --drive-root-folder-id=\"$DRIVE_FOLDER_ID\" --stats=15s\nrclone copyto\
+        \ \"$OFFSETS_FILE\" \\\n  \"${RCLONE_REMOTE}runtime-x86_64.bionic-offsets.h\" \\\n  --drive-root-folder-id=\"$DRIVE_FOLDER_ID\" --stats=15s\n"

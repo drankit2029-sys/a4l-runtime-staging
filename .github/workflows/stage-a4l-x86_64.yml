@@ -40,6 +40,7 @@ jobs:
               framework-res libandroid_runtime libacl_graphics_jni libacl_gles_jni
               framework-minus-apex framework-graphics ext telephony-common
               voip-common ims-common com.android.runtime
+              crtbegin_dynamic crtend_android
     steps:
       - name: Reclaim runner disk space
         run: |
@@ -195,6 +196,22 @@ jobs:
                       /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost
           sudo docker image prune --all --force || true
           df -h /
+      - name: Configure zram swap (keeps disk free for out/)
+        run: |
+          sudo swapoff -a || true
+          if sudo modprobe zram && sudo zramctl /dev/zram0 --algorithm zstd --size 16G; then
+            sudo mkswap /dev/zram0
+            sudo swapon -p 100 /dev/zram0
+            echo "zram enabled (16G zstd)"
+          else
+            echo "zram unavailable; falling back to 4G swapfile"
+            sudo fallocate -l 4G /a4l.swap
+            sudo chmod 600 /a4l.swap
+            sudo mkswap /a4l.swap
+            sudo swapon /a4l.swap
+          fi
+          free -h
+          df -h /
       - name: Install tools
         run: |
           sudo apt-get update -qq
@@ -252,6 +269,22 @@ jobs:
             [ -f "$ACL_AOSP_ROOT/frameworks/base/data/fonts/fonts.xml" ] && cp "$ACL_AOSP_ROOT/frameworks/base/data/fonts/fonts.xml" "$SYS_PATCH/etc/fonts.xml"
             cp "$ACL_AOSP_ROOT/external/roboto-fonts"/*.ttf "$SYS_PATCH/fonts/" 2>/dev/null || true
             cp "$ACL_AOSP_ROOT/frameworks/base/data/fonts"/*.ttf "$SYS_PATCH/fonts/" 2>/dev/null || true
+          fi
+          # stage-bionic needs NON-apex crtbegin_dynamic/crtend_android objects;
+          # shard builds may only produce apex10000 variants (runs
+          # 51504893755/51525853587 packed only _apex10000 crt objects).
+          # Build the plain variants here from synced sources when absent.
+          CRT_PRESENT="$ACL_AOSP_ROOT/out/soong/.intermediates/bionic/libc/crtbegin_dynamic/android_x86_64/crtbegin_dynamic.o"
+          if [ ! -e "$CRT_PRESENT" ]; then
+            echo "Building crtbegin_dynamic/crtend_android in stage job..."
+            pushd "$ACL_AOSP_ROOT" >/dev/null
+            set +u
+            # shellcheck disable=SC1091
+            source build/envsetup.sh
+            lunch aosp_x86_64-eng
+            m -j"$JOBS" crtbegin_dynamic crtend_android
+            set -u
+            popd >/dev/null
           fi
           "$RUNNER_TEMP/a4l/tools/stage-runtime.sh" \
             --arch x86_64 \
